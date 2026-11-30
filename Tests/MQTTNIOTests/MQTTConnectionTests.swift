@@ -28,6 +28,19 @@ struct MQTTConnectionTests {
         }
     }
 
+    @Test(arguments: [UInt16(0), 1, 2, 3, 4, 5, 30, 60, UInt16.max])
+    func serverKeepAliveDoesNotUnderflow(seconds: UInt16) async throws {
+        try await withTestMQTTServer(
+            configuration: .init(versionConfiguration: .v5_0()),
+            connackProperties: [.serverKeepAlive(seconds)]
+        ) { connection in
+            try await connection.ping()
+        } server: { channel in
+            #expect(try await channel.waitForOutboundPacket().type == .PINGREQ)
+            try await channel.writeInboundPacket(MQTTPingrespPacket(), version: .v5_0)
+        }
+    }
+
     @Test("A refused CONNACK carries its reason code and properties")
     func testConnectionRefusedCarriesConnackProperties() async throws {
         let clientID = "reasonErrorV5"
@@ -54,6 +67,60 @@ struct MQTTConnectionTests {
             #expect(ack.reason == .notAuthorized)
             #expect(ack.properties.contains(.reasonString("device not registered")))
             #expect(ack.properties.contains(.userProperty("error-code", "DEVICE_UNKNOWN")))
+        }
+        _ = await connection.closeAndCleanup(sendDisconnect: false)
+    }
+
+    @Test("CONNACK properties are available on the connection")
+    func connackPropertiesAvailable() async throws {
+        let properties: MQTTProperties = [.receiveMaximum(1), .maximumPacketSize(4096), .userProperty("region", "test")]
+        try await withTestMQTTServer(configuration: .init(versionConfiguration: .v5_0()), connackProperties: properties) { connection in
+            #expect(await connection.connackProperties == properties)
+        } server: { _ in
+        }
+    }
+
+    @Test("MQTT 3.1.1 connection has no CONNACK properties")
+    func connackPropertiesEmptyForV311() async throws {
+        try await withTestMQTTServer { connection in
+            #expect(await connection.connackProperties.count == 0)
+        } server: { _ in
+        }
+    }
+
+    @Test("CONNACK properties are only stored after a successful CONNACK", arguments: [false, true])
+    func connackPropertiesOnlySetAfterSuccess(refused: Bool) async throws {
+        let clientID = "connack-properties-test"
+        let channel = NIOAsyncTestingChannel()
+        let connection = try await MQTTConnection.setupChannelAndConnect(
+            channel,
+            configuration: .init(versionConfiguration: .v5_0()),
+            session: .init(clientID: clientID, logger: Logger.current)
+        )
+        #expect(await connection.connackProperties.count == 0)
+        async let connect: Bool = connection.sendConnect(clientID: clientID, cleanSession: true)
+
+        _ = try await channel.waitForOutboundPacket()
+        let connack = MQTTConnAckPacket(
+            returnCode: refused ? MQTTReasonCode.notAuthorized.rawValue : 0,
+            acknowledgeFlags: 0,
+            properties: [.receiveMaximum(2)]
+        )
+        try await channel.writeInboundPacket(connack, version: .v5_0)
+
+        if refused {
+            do {
+                _ = try await connect
+                Issue.record("Expected the broker to refuse the connection")
+            } catch let MQTTError.reasonError(ack) {
+                #expect(ack.reason == .notAuthorized)
+                #expect(ack.properties == connack.properties)
+            }
+            #expect(await connection.connackProperties.count == 0)
+        } else {
+            let sessionPresent = try await connect
+            #expect(sessionPresent == false)
+            #expect(await connection.connackProperties == connack.properties)
         }
         _ = await connection.closeAndCleanup(sendDisconnect: false)
     }
@@ -251,6 +318,61 @@ struct MQTTConnectionTests {
         }
     }
 
+    @Test("Server Refuses Subscription")
+    func serverRefusesSubscription() async throws {
+        try await withTestMQTTServer { connection in
+            try await connection.subscribe(to: [.init(topicFilter: "forbidden/#", qos: .atLeastOnce)]) { subscription in
+                let suback = try #require(subscription.suback)
+                guard case .v3_1_1(let s) = suback else {
+                    Issue.record("Unexpected SUBACK version")
+                    return
+                }
+                #expect(s.returnCodes == [.failure])
+            }
+        } server: { channel in
+            // Receive SUBSCRIBE, refuse it
+            let subscribe = try MQTTSubscribePacket.read(version: .v3_1_1, from: try await channel.waitForOutboundPacket())
+            let suback = MQTTSubAckPacket(type: .SUBACK, packetId: subscribe.packetId, reasons: [.unspecifiedError], version: .v3_1_1)
+            try await channel.writeInboundPacket(suback, version: .v3_1_1)
+
+            let packet = try await channel.waitForOutboundPacket()
+            #expect(packet.type == .UNSUBSCRIBE)
+            let unsubscribe = try MQTTUnsubscribePacket.read(version: .v3_1_1, from: packet)
+            let unsuback = MQTTSubAckPacket(type: .UNSUBACK, packetId: unsubscribe.packetId, reasons: [.success], version: .v3_1_1)
+            try await channel.writeInboundPacket(unsuback, version: .v3_1_1)
+        }
+    }
+
+    @Test("Incorrect Number of Subscription Return Codes")
+    func incorrectNumberOfSubscriptionReturnCodes() async throws {
+        try await withTestMQTTServer { connection in
+            await #expect(throws: MQTTError.badResponse) {
+                try await connection.subscribe(to: [.init(topicFilter: "testTopic/+", qos: .atMostOnce)]) { _ in }
+            }
+
+            // Verify that session storage is left in a good state
+            try await connection.subscribe(to: [.init(topicFilter: "testTopic/+", qos: .atMostOnce)]) { subscription in
+                let suback = try #require(subscription.suback)
+                guard case .v3_1_1(let s) = suback else {
+                    Issue.record("Unexpected SUBACK version")
+                    return
+                }
+                #expect(s.returnCodes == [.grantedQoS0])
+            }
+        } server: { channel in
+            let firstSubscribe = try MQTTSubscribePacket.read(version: .v3_1_1, from: try await channel.waitForOutboundPacket())
+            let firstSuback = MQTTSubAckPacket(type: .SUBACK, packetId: firstSubscribe.packetId, reasons: [.success, .success], version: .v3_1_1)
+            try await channel.writeInboundPacket(firstSuback, version: .v3_1_1)
+
+            let secondSubscribe = try MQTTSubscribePacket.read(version: .v3_1_1, from: try await channel.waitForOutboundPacket())
+            let secondSuback = MQTTSubAckPacket(type: .SUBACK, packetId: secondSubscribe.packetId, reasons: [.success], version: .v3_1_1)
+            try await channel.writeInboundPacket(secondSuback, version: .v3_1_1)
+            let unsubscribe = try MQTTUnsubscribePacket.read(version: .v3_1_1, from: try await channel.waitForOutboundPacket())
+            let unsuback = MQTTSubAckPacket(type: .UNSUBACK, packetId: unsubscribe.packetId, reasons: [.success], version: .v3_1_1)
+            try await channel.writeInboundPacket(unsuback, version: .v3_1_1)
+        }
+    }
+
     @Test
     func testTopicFilter() async throws {
         try await withTestSubscription(subscribeInfos: [.init(topicFilter: "testTopic/+", qos: .atMostOnce)]) { sub in
@@ -361,7 +483,7 @@ struct MQTTConnectionTests {
                 )
                 subscriptionIds.append(subscriptionId)
                 // send SUBACK
-                let suback = MQTTSubAckPacket(type: .SUBACK, packetId: subscribePacket.packetId, reasons: [.success])
+                let suback = MQTTSubAckPacket(type: .SUBACK, packetId: subscribePacket.packetId, reasons: [.success], version: .v5_0)
                 try await channel.writeInboundPacket(suback, version: .v5_0)
             }
             try #require(subscriptionIds.count == subscribeInfos.count)
@@ -385,7 +507,7 @@ struct MQTTConnectionTests {
                 let packet = try await channel.waitForOutboundPacket()
                 let unsubscribePacket = try MQTTUnsubscribePacket.read(version: .v5_0, from: packet)
                 // send SUBACK
-                let unsuback = MQTTSubAckPacket(type: .UNSUBACK, packetId: unsubscribePacket.packetId, reasons: [.success])
+                let unsuback = MQTTSubAckPacket(type: .UNSUBACK, packetId: unsubscribePacket.packetId, reasons: [.success], version: .v5_0)
                 try await channel.writeInboundPacket(unsuback, version: .v5_0)
             }
         }
@@ -414,13 +536,13 @@ struct MQTTConnectionTests {
             }
             #expect(hasSubscriptionIdentifier == expectIdentifier)
             // send SUBACK
-            let suback = MQTTSubAckPacket(type: .SUBACK, packetId: subscribePacket.packetId, reasons: [.success])
+            let suback = MQTTSubAckPacket(type: .SUBACK, packetId: subscribePacket.packetId, reasons: [.success], version: .v5_0)
             try await channel.writeInboundPacket(suback, version: .v5_0)
 
             // receive UNSUBSCRIBE
             let unsubscribePacket = try MQTTUnsubscribePacket.read(version: .v5_0, from: try await channel.waitForOutboundPacket())
             // send UNSUBACK
-            let unsuback = MQTTSubAckPacket(type: .UNSUBACK, packetId: unsubscribePacket.packetId, reasons: [.success])
+            let unsuback = MQTTSubAckPacket(type: .UNSUBACK, packetId: unsubscribePacket.packetId, reasons: [.success], version: .v5_0)
             try await channel.writeInboundPacket(unsuback, version: .v5_0)
         }
     }
@@ -903,7 +1025,8 @@ struct MQTTConnectionTests {
                     type: .SUBACK,
                     packetId: subscribePacket.packetId,
                     reasons: [.success],
-                    properties: .init()
+                    properties: .init(),
+                    version: .v5_0
                 )
                 try await channel.writeInboundPacket(suback, version: .v5_0)
 
@@ -928,7 +1051,8 @@ struct MQTTConnectionTests {
                     type: .UNSUBACK,
                     packetId: unsubscribePacket.packetId,
                     reasons: [.success],
-                    properties: .init()
+                    properties: .init(),
+                    version: .v5_0
                 )
                 try await channel.writeInboundPacket(unsuback, version: .v5_0)
             }
